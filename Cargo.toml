@@ -1,5 +1,5 @@
 [package]
-name = "operation_ironclad"
+name = "crackme"
 version = "0.1.0"
 edition = "2021"
 
@@ -10,5 +10,5 @@ edition = "2021"
 [profile.release]
 opt-level = 2
 debug = false
-strip = true    # symbols stripped - function names won't show in Ghidra/nm
+strip = false   # symbols kept in - not stripped, per request
 panic = "abort"

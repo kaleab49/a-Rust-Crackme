@@ -1,20 +1,17 @@
 use std::io::{self, Write};
 
 // ============================================================
-// WAR LEDGER - CAMPAIGN OF ADWA, 1896
-// You command a front-line position. Supplies are limited: you
-// are given four requisition orders. Each one is logged in the
-// ledger like any other expense, and headquarters notices if you
-// lean too hard on one kind of supply - but the ledger itself
-// has nothing to do with what unlocks the sealed report. That
-// takes the commander's actual codeword.
+// THE ADWA CHRONICLE - 1896
+// A field ledger kept during the campaign that ended in victory
+// at Adwa. Supplies are logged as they're requested. Somewhere
+// in the chronicle is a sealed entry - it opens only for the
+// correct word.
 // ============================================================
 //
 // Every encoded constant below is: plaintext -> XOR (repeating key)
-// -> Base85 (RFC1924/git alphabet). Only ONE is ever decoded, and
-// only if the codeword is entered correctly. The rest are old
-// ledger entries, kept for the record but never checked against
-// anything.
+// -> Base36 (digits 0-9, letters a-z). Only ONE is ever decoded,
+// and only if the word entered matches. The rest are old entries,
+// kept for the record but never checked against anything.
 
 #[derive(Clone, Copy)]
 enum Category {
@@ -49,57 +46,60 @@ fn category_cost(c: Category) -> f32 {
     }
 }
 
-// --- hidden ledger machinery -------------------------------------------
+// --- hidden chronicle machinery ------------------------------------------
 
-const B85_ALPHABET: &[u8] =
-    b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~";
+/// Decode a base36 string (digits 0-9, lowercase a-z) back into
+/// exactly `out_len` bytes, most significant byte first.
+fn base36_decode(input: &str, out_len: usize) -> Vec<u8> {
+    let mut num: Vec<u8> = Vec::new(); // little-endian, base 256
 
-fn b85_decode(input: &str) -> Vec<u8> {
-    let mut rev = [255u8; 256];
-    for (i, &c) in B85_ALPHABET.iter().enumerate() {
-        rev[c as usize] = i as u8;
-    }
+    for c in input.chars() {
+        let digit: u32 = match c {
+            '0'..='9' => (c as u32) - ('0' as u32),
+            'a'..='z' => (c as u32) - ('a' as u32) + 10,
+            _ => 0,
+        };
 
-    let bytes = input.as_bytes();
-    let mut out = Vec::new();
-    let mut chunk = [0u8; 5];
-    let mut chunk_len = 0;
-
-    for &b in bytes {
-        chunk[chunk_len] = rev[b as usize];
-        chunk_len += 1;
-        if chunk_len == 5 {
-            let mut value: u32 = 0;
-            for &d in &chunk {
-                value = value.wrapping_mul(85).wrapping_add(d as u32);
-            }
-            out.push((value >> 24) as u8);
-            out.push((value >> 16) as u8);
-            out.push((value >> 8) as u8);
-            out.push(value as u8);
-            chunk_len = 0;
+        let mut carry = digit;
+        for byte in num.iter_mut() {
+            let v = (*byte as u32) * 36 + carry;
+            *byte = (v & 0xFF) as u8;
+            carry = v >> 8;
+        }
+        while carry > 0 {
+            num.push((carry & 0xFF) as u8);
+            carry >>= 8;
         }
     }
 
-    if chunk_len > 0 {
-        let pad = 5 - chunk_len;
-        for i in chunk_len..5 {
-            chunk[i] = 84;
-        }
-        let mut value: u32 = 0;
-        for &d in &chunk {
-            value = value.wrapping_mul(85).wrapping_add(d as u32);
-        }
-        let bytes4 = [
-            (value >> 24) as u8,
-            (value >> 16) as u8,
-            (value >> 8) as u8,
-            value as u8,
-        ];
-        out.extend_from_slice(&bytes4[..4 - pad]);
+    while num.len() < out_len {
+        num.push(0);
     }
+    num.reverse();
+    if num.len() > out_len {
+        let start = num.len() - out_len;
+        num = num[start..].to_vec();
+    }
+    num
+}
 
-    out
+const XOR_SPLIT_BYTE: u8 = 0x2A;
+
+// The real key is stored in two pieces and only joined at runtime -
+// there's no single "LIONOFJUDAH" string sitting in the binary.
+const REAL_KEY_PART_A: &str = "LIONOF";
+const REAL_KEY_PART_B_OBF: [u8; 5] = [96, 127, 110, 107, 98];
+
+fn reconstruct_key(part_a: &str, part_b_obf: &[u8]) -> String {
+    let mut key = String::from(part_a);
+    for &b in part_b_obf {
+        key.push((b ^ XOR_SPLIT_BYTE) as char);
+    }
+    key
+}
+
+fn real_key() -> String {
+    reconstruct_key(REAL_KEY_PART_A, &REAL_KEY_PART_B_OBF)
 }
 
 fn xor_key(data: &[u8], key: &[u8]) -> Vec<u8> {
@@ -109,55 +109,114 @@ fn xor_key(data: &[u8], key: &[u8]) -> Vec<u8> {
         .collect()
 }
 
-/// The genuine campaign report, decoded only if the commander's
-/// codeword is entered correctly.
+/// The genuine chronicle entry, decoded only if the entered word
+/// matches it exactly.
 fn decode_real_entry() -> String {
-    let encoded = "4GkC%G%_M)8!dT!ClD%pAbB(}ax4=)Cw&k!dN^<|H2";
-    let key = b"LIONOFJUDAH";
-    let xored = xor_key(&b85_decode(encoded), key);
+    let encoded = "2b9u0utfb1l2tx045155atb4ph6odiaeo0z0e1xuan423aufrjp";
+    let key = real_key();
+    let bytes = base36_decode(encoded, 33);
+    let xored = xor_key(&bytes, key.as_bytes());
     String::from_utf8_lossy(&xored).to_string()
 }
 
-/// Old ledger entry, kept for the record - never checked against anything.
+/// Old chronicle entry, kept for the record - never checked against anything.
 fn decode_archive_entry_1() -> String {
-    let encoded = "3;`JgHye0oY71Hea}g<i77hgpU`q";
+    let encoded = "1ywoutg4e1r4btcsz5e0w4qrkmkaxgx2rv";
     let key = b"MENELIK1896";
-    let xored = xor_key(&b85_decode(encoded), key);
+    let bytes = base36_decode(encoded, 22);
+    let xored = xor_key(&bytes, key);
     String::from_utf8_lossy(&xored).to_string()
 }
 
 fn decode_archive_entry_2() -> String {
-    let encoded = "4GRPnD-RzL4Q2!i3<ebd92y;b2{H";
+    let encoded = "251ks6z9ajvbd83ag0wvgp8lj7d8mbr2nm";
     let key = b"LOSTPAPER2";
-    let xored = xor_key(&b85_decode(encoded), key);
+    let bytes = base36_decode(encoded, 22);
+    let xored = xor_key(&bytes, key);
     String::from_utf8_lossy(&xored).to_string()
 }
 
 fn decode_archive_entry_3() -> String {
-    let encoded = "0}%xeFB%;U8gc~`8vqL(02l#!2L~?";
+    let encoded = "3kt11xmhti9zeeofa5g0omse55e6baeylgv";
     let key = b"BURNTNOTE3";
-    let xored = xor_key(&b85_decode(encoded), key);
+    let bytes = base36_decode(encoded, 23);
+    let xored = xor_key(&bytes, key);
     String::from_utf8_lossy(&xored).to_string()
+}
+
+// --- structurally identical decoy checks --------------------------------
+// These look exactly like the real check: split key, decode, compare.
+// Neither is reachable from the normal menu - only from undocumented
+// flags - but nothing in their shape gives that away by itself.
+
+const DECOY1_KEY_PART_A: &str = "FALSEW";
+const DECOY1_KEY_PART_B_OBF: [u8; 4] = [101, 120, 110, 27];
+
+fn decoy1_key() -> String {
+    reconstruct_key(DECOY1_KEY_PART_A, &DECOY1_KEY_PART_B_OBF)
+}
+
+fn decode_decoy_check_1() -> String {
+    let encoded = "1m8uolp8ge3rsh38l2v8f2twh83oqqk3pylv2";
+    let key = decoy1_key();
+    let bytes = base36_decode(encoded, 24);
+    let xored = xor_key(&bytes, key.as_bytes());
+    String::from_utf8_lossy(&xored).to_string()
+}
+
+fn verify_word_decoy1() {
+    print!("Enter the word of victory > ");
+    io::stdout().flush().unwrap();
+    let mut input = String::new();
+    io::stdin().read_line(&mut input).expect("Failed to read input");
+    let word = input.trim();
+
+    if word == decoy1_key() {
+        println!();
+        println!("The word is correct. The sealed entry opens...");
+        println!("  >>> {} <<<", decode_decoy_check_1());
+    } else {
+        println!();
+        println!("That is not the word. The entry stays sealed.");
+    }
+}
+
+const DECOY2_KEY_PART_A: &str = "TRAPKE";
+const DECOY2_KEY_PART_B_OBF: [u8; 4] = [115, 26, 26, 24];
+
+fn decoy2_key() -> String {
+    reconstruct_key(DECOY2_KEY_PART_A, &DECOY2_KEY_PART_B_OBF)
+}
+
+fn decode_decoy_check_2() -> String {
+    let encoded = "4uygdla5jx5nxxveg7x2ycj4l0ta3t3146ujx";
+    let key = decoy2_key();
+    let bytes = base36_decode(encoded, 24);
+    let xored = xor_key(&bytes, key.as_bytes());
+    String::from_utf8_lossy(&xored).to_string()
+}
+
+fn verify_word_decoy2() {
+    print!("Enter the word of victory > ");
+    io::stdout().flush().unwrap();
+    let mut input = String::new();
+    io::stdin().read_line(&mut input).expect("Failed to read input");
+    let word = input.trim();
+
+    if word == decoy2_key() {
+        println!();
+        println!("The word is correct. The sealed entry opens...");
+        println!("  >>> {} <<<", decode_decoy_check_2());
+    } else {
+        println!();
+        println!("That is not the word. The entry stays sealed.");
+    }
 }
 
 const NUM_ROUNDS: usize = 4;
 
-/// A quartermaster's private notebook entry. Never printed during
-/// normal play - only reachable via an undocumented flag - but the
-/// string itself still lives in the binary's data section.
-const NOTEBOOK_HINT: &str = "Water-stained page, hard to read: \
-'Powder first, to hold the line. Then more hands, for the wall. \
-Then tend the wounded, once the wall holds. Then powder again, \
-before the guns fall quiet.'";
-
-fn show_debug_notebook() {
-    println!("You find a notebook in the mud.");
-    println!();
-    println!("{}", NOTEBOOK_HINT);
-}
-
 fn show_archive() {
-    println!("OLD LEDGER ENTRIES (unverified, kept for the record):");
+    println!("OLD CHRONICLE ENTRIES (unverified, kept for the record):");
     println!("  1895 entry: {}", decode_archive_entry_1());
     println!("  1896 entry: {}", decode_archive_entry_2());
     println!("  undated entry: {}", decode_archive_entry_3());
@@ -187,20 +246,20 @@ fn prompt_choice(round: usize) -> Category {
     }
 }
 
-fn verify_codeword() {
-    print!("Enter the commander's codeword > ");
+fn verify_word() {
+    print!("Enter the word of victory > ");
     io::stdout().flush().unwrap();
     let mut input = String::new();
     io::stdin().read_line(&mut input).expect("Failed to read input");
-    let codeword = input.trim();
+    let word = input.trim();
 
-    if codeword == decode_real_entry() {
+    if word == real_key() {
         println!();
-        println!("Codeword accepted. Command unseals the campaign record...");
+        println!("The word is correct. The sealed entry opens...");
         println!("  >>> {} <<<", decode_real_entry());
     } else {
         println!();
-        println!("Codeword rejected. The record stays sealed.");
+        println!("That is not the word. The entry stays sealed.");
     }
 }
 
@@ -210,13 +269,17 @@ fn main() {
         show_archive();
         return;
     }
-    if args.len() > 1 && args[1] == "--debug" {
-        show_debug_notebook();
+    if args.len() > 1 && args[1] == "--check1" {
+        verify_word_decoy1();
+        return;
+    }
+    if args.len() > 1 && args[1] == "--check2" {
+        verify_word_decoy2();
         return;
     }
 
     println!("=====================================================");
-    println!("        WAR LEDGER - CAMPAIGN OF ADWA, 1896");
+    println!("              THE ADWA CHRONICLE - 1896");
     println!("=====================================================");
     println!();
     println!("\"I shall not fold my arms and be a spectator when");
@@ -224,9 +287,8 @@ fn main() {
     println!(" Africa amongst themselves.\"");
     println!("                            - Emperor Menelik II");
     println!();
-    println!("You hold a front-line position. Supplies are short.");
-    println!("Headquarters grants you {} requisition orders.", NUM_ROUNDS);
-    println!("Every order is entered in the ledger. Choose carefully.");
+    println!("Supplies are short. You have {} requisition orders.", NUM_ROUNDS);
+    println!("Every order is entered in the chronicle. Choose carefully.");
 
     let mut expenses: Vec<Expense> = Vec::new();
     let mut ammo_count = 0u32;
@@ -289,9 +351,9 @@ fn main() {
 
     loop {
         println!();
-        println!("1. List Ledger Entries");
+        println!("1. List Chronicle Entries");
         println!("2. Total Expenditure");
-        println!("3. Verify Commander's Codeword");
+        println!("3. Speak the Word of Victory");
         println!("4. Quit");
         print!("> ");
         io::stdout().flush().unwrap();
@@ -308,9 +370,9 @@ fn main() {
             Ok(2) => {
                 println!("Total expenditure: {:.2}", total_expense(&expenses));
             }
-            Ok(3) => verify_codeword(),
+            Ok(3) => verify_word(),
             Ok(4) => {
-                println!("Ledger closed.");
+                println!("See You on the other Side Commandor!");
                 break;
             }
             _ => println!("Invalid choice."),
