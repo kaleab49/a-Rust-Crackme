@@ -85,10 +85,25 @@ fn base36_decode(input: &str, out_len: usize) -> Vec<u8> {
 
 const XOR_SPLIT_BYTE: u8 = 0x2A;
 
-// The real key is stored in two pieces and only joined at runtime -
-// there's no single "LIONOFJUDAH" string sitting in the binary.
-const REAL_KEY_PART_A: &str = "LIONOF";
-const REAL_KEY_PART_B_OBF: [u8; 5] = [96, 127, 110, 107, 98];
+// The real key is stored one letter at a time, each individually
+// obfuscated, and only joined together at runtime - there is no
+// contiguous "LIONOFJUDAH" (or any substring of it) anywhere in
+// the binary's data.
+const REAL_KEY_LETTERS_OBF: [u8; 11] =
+    [245, 246, 200, 203, 200, 243, 247, 194, 253, 254, 241];
+
+fn deobf_letter(stored: u8) -> u8 {
+    // inverse of: stored = ((orig + 0x13) ^ 0xAA)
+    let t = stored ^ 0xAA;
+    t.wrapping_sub(0x13)
+}
+
+fn real_key() -> String {
+    REAL_KEY_LETTERS_OBF
+        .iter()
+        .map(|&b| deobf_letter(b) as char)
+        .collect()
+}
 
 fn reconstruct_key(part_a: &str, part_b_obf: &[u8]) -> String {
     let mut key = String::from(part_a);
@@ -98,15 +113,86 @@ fn reconstruct_key(part_a: &str, part_b_obf: &[u8]) -> String {
     key
 }
 
-fn real_key() -> String {
-    reconstruct_key(REAL_KEY_PART_A, &REAL_KEY_PART_B_OBF)
-}
-
 fn xor_key(data: &[u8], key: &[u8]) -> Vec<u8> {
     data.iter()
         .enumerate()
         .map(|(i, &b)| b ^ key[i % key.len()])
         .collect()
+}
+
+// --- flavor re-encodings for the flag reveal (never Base64) -------------
+
+fn to_hex(data: &[u8]) -> String {
+    data.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+fn to_binary(data: &[u8]) -> String {
+    data.iter()
+        .map(|b| format!("{:08b}", b))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn to_octal(data: &[u8]) -> String {
+    data.iter()
+        .map(|b| format!("{:03o}", b))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn rot13(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_uppercase() {
+                (((c as u8 - b'A' + 13) % 26) + b'A') as char
+            } else if c.is_ascii_lowercase() {
+                (((c as u8 - b'a' + 13) % 26) + b'a') as char
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+fn to_base32(data: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut bits: u32 = 0;
+    let mut bit_count: u32 = 0;
+    let mut out = String::new();
+
+    for &b in data {
+        bits = (bits << 8) | b as u32;
+        bit_count += 8;
+        while bit_count >= 5 {
+            bit_count -= 5;
+            let idx = (bits >> bit_count) & 0x1F;
+            out.push(ALPHABET[idx as usize] as char);
+        }
+    }
+    if bit_count > 0 {
+        let idx = (bits << (5 - bit_count)) & 0x1F;
+        out.push(ALPHABET[idx as usize] as char);
+    }
+    out
+}
+
+/// Picks one of several non-Base64 encodings at random (seeded from
+/// the system clock) and returns (format name, encoded text).
+fn random_encode(flag: &str) -> (&'static str, String) {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .subsec_nanos();
+    let bytes = flag.as_bytes();
+
+    match nanos % 5 {
+        0 => ("hex", to_hex(bytes)),
+        1 => ("binary", to_binary(bytes)),
+        2 => ("octal", to_octal(bytes)),
+        3 => ("base32", to_base32(bytes)),
+        _ => ("rot13", rot13(flag)),
+    }
 }
 
 /// The genuine chronicle entry, decoded only if the entered word
@@ -256,7 +342,10 @@ fn verify_word() {
     if word == real_key() {
         println!();
         println!("The word is correct. The sealed entry opens...");
-        println!("  >>> {} <<<", decode_real_entry());
+        let flag = decode_real_entry();
+        println!("  >>> {} <<<", flag);
+        let (fmt_name, encoded) = random_encode(&flag);
+        println!("  (also transmitted in {}: {})", fmt_name, encoded);
     } else {
         println!();
         println!("That is not the word. The entry stays sealed.");
