@@ -1,0 +1,14 @@
+[package]
+name = "operation_ironclad"
+version = "0.1.0"
+edition = "2021"
+
+# Deliberately no dependencies - everything (base85 decode, XOR, hashing)
+# is hand-rolled in src/main.rs so the whole algorithm lives in the binary
+# for reverse engineers to find, rather than in an easily-fingerprinted crate.
+
+[profile.release]
+opt-level = 2
+debug = false
+strip = true    # symbols stripped - function names won't show in Ghidra/nm
+panic = "abort"
