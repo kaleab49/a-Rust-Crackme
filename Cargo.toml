@@ -1,14 +1,14 @@
 [package]
-name = "crackme"
-version = "0.1.0"
+name = "The_Real_ADWA"
+version = "2.0.0"
 edition = "2021"
 
-# Deliberately no dependencies - everything (base85 decode, XOR, hashing)
-# is hand-rolled in src/main.rs so the whole algorithm lives in the binary
-# for reverse engineers to find, rather than in an easily-fingerprinted crate.
+[[bin]]
+name = "The_Real_ADWA"
+path = "src/main.rs"
 
 [profile.release]
-opt-level = 2
-debug = false
-strip = false   # symbols kept in - not stripped, per request
+opt-level = 3
+strip = false
 panic = "abort"
+lto = true

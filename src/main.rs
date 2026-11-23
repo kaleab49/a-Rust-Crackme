@@ -1,470 +1,215 @@
-use std::io::{self, Write};
+use std::io::{self, Write, Read};
 
-// ============================================================
-// THE ADWA CHRONICLE - 1896
-// A field ledger kept during the campaign that ended in victory
-// at Adwa. Supplies are logged as they're requested. Somewhere
-// in the chronicle is a sealed entry - it opens only for the
-// correct word.
-// ============================================================
-//
-// Every encoded constant below is: plaintext -> XOR (repeating key)
-// -> Base36 (digits 0-9, letters a-z). Only ONE is ever decoded,
-// and only if the word entered matches. The rest are old entries,
-// kept for the record but never checked against anything.
+// ---------------------------------------------------------------------
+// Base92 (custom alphabet, 4 bytes <-> 5 digits, big-endian bignum chunks)
+// ---------------------------------------------------------------------
+const ALPHABET: [u8; 92] = [
+    33, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56,
+    57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
+    80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102,
+    103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120,
+    121, 122, 123, 124, 125, 126,
+];
 
-#[derive(Clone, Copy)]
-enum Category {
-    Ammunition,
-    Reinforcements,
-    Medical,
+fn alpha_index(c: u8) -> u32 {
+    ALPHABET.iter().position(|&x| x == c).unwrap_or(0) as u32
 }
 
-struct Expense {
-    amount: f32,
-    category: Category,
-    notes: String,
-}
-
-fn total_expense(expenses: &Vec<Expense>) -> f32 {
-    expenses.iter().map(|e| e.amount).sum()
-}
-
-fn category_name(c: Category) -> &'static str {
-    match c {
-        Category::Ammunition => "Ammunition",
-        Category::Reinforcements => "Reinforcements",
-        Category::Medical => "Medical",
-    }
-}
-
-fn category_cost(c: Category) -> f32 {
-    match c {
-        Category::Ammunition => 50.0,
-        Category::Reinforcements => 80.0,
-        Category::Medical => 30.0,
-    }
-}
-
-// --- hidden chronicle machinery ------------------------------------------
-
-/// Decode a base36 string (digits 0-9, lowercase a-z) back into
-/// exactly `out_len` bytes, most significant byte first.
-fn base36_decode(input: &str, out_len: usize) -> Vec<u8> {
-    let mut num: Vec<u8> = Vec::new(); // little-endian, base 256
-
-    for c in input.chars() {
-        let digit: u32 = match c {
-            '0'..='9' => (c as u32) - ('0' as u32),
-            'a'..='z' => (c as u32) - ('a' as u32) + 10,
-            _ => 0,
-        };
-
-        let mut carry = digit;
-        for byte in num.iter_mut() {
-            let v = (*byte as u32) * 36 + carry;
-            *byte = (v & 0xFF) as u8;
-            carry = v >> 8;
+fn base92_decode(s: &str) -> Vec<u8> {
+    let bytes: Vec<u8> = s.bytes().collect();
+    let mut out = Vec::new();
+    for group in bytes.chunks(5) {
+        let mut val: u64 = 0;
+        for &c in group {
+            val = val * 92 + alpha_index(c) as u64;
         }
-        while carry > 0 {
-            num.push((carry & 0xFF) as u8);
-            carry >>= 8;
-        }
-    }
-
-    while num.len() < out_len {
-        num.push(0);
-    }
-    num.reverse();
-    if num.len() > out_len {
-        let start = num.len() - out_len;
-        num = num[start..].to_vec();
-    }
-    num
-}
-
-const XOR_SPLIT_BYTE: u8 = 0x2A;
-
-// The real key is stored one letter at a time, each individually
-// obfuscated, and only joined together at runtime - there is no
-// contiguous "LIONOFJUDAH" (or any substring of it) anywhere in
-// the binary's data.
-const REAL_KEY_LETTERS_OBF: [u8; 11] =
-    [245, 246, 200, 203, 200, 243, 247, 194, 253, 254, 241];
-
-fn deobf_letter(stored: u8) -> u8 {
-    // inverse of: stored = ((orig + 0x13) ^ 0xAA)
-    let t = stored ^ 0xAA;
-    t.wrapping_sub(0x13)
-}
-
-fn real_key() -> String {
-    REAL_KEY_LETTERS_OBF
-        .iter()
-        .map(|&b| deobf_letter(b) as char)
-        .collect()
-}
-
-fn reconstruct_key(part_a: &str, part_b_obf: &[u8]) -> String {
-    let mut key = String::from(part_a);
-    for &b in part_b_obf {
-        key.push((b ^ XOR_SPLIT_BYTE) as char);
-    }
-    key
-}
-
-fn xor_key(data: &[u8], key: &[u8]) -> Vec<u8> {
-    data.iter()
-        .enumerate()
-        .map(|(i, &b)| b ^ key[i % key.len()])
-        .collect()
-}
-
-// --- flavor re-encodings for the flag reveal (never Base64) -------------
-
-fn to_hex(data: &[u8]) -> String {
-    data.iter().map(|b| format!("{:02x}", b)).collect()
-}
-
-fn to_binary(data: &[u8]) -> String {
-    data.iter()
-        .map(|b| format!("{:08b}", b))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn to_octal(data: &[u8]) -> String {
-    data.iter()
-        .map(|b| format!("{:03o}", b))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn rot13(s: &str) -> String {
-    s.chars()
-        .map(|c| {
-            if c.is_ascii_uppercase() {
-                (((c as u8 - b'A' + 13) % 26) + b'A') as char
-            } else if c.is_ascii_lowercase() {
-                (((c as u8 - b'a' + 13) % 26) + b'a') as char
-            } else {
-                c
-            }
-        })
-        .collect()
-}
-
-fn to_base32(data: &[u8]) -> String {
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-    let mut bits: u32 = 0;
-    let mut bit_count: u32 = 0;
-    let mut out = String::new();
-
-    for &b in data {
-        bits = (bits << 8) | b as u32;
-        bit_count += 8;
-        while bit_count >= 5 {
-            bit_count -= 5;
-            let idx = (bits >> bit_count) & 0x1F;
-            out.push(ALPHABET[idx as usize] as char);
-        }
-    }
-    if bit_count > 0 {
-        let idx = (bits << (5 - bit_count)) & 0x1F;
-        out.push(ALPHABET[idx as usize] as char);
+        let b = val.to_be_bytes();
+        out.extend_from_slice(&b[4..8]);
     }
     out
 }
 
-/// Picks one of several non-Base64 encodings at random (seeded from
-/// the system clock) and returns (format name, encoded text).
-fn random_encode(flag: &str) -> (&'static str, String) {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .subsec_nanos();
-    let bytes = flag.as_bytes();
-
-    match nanos % 5 {
-        0 => ("hex", to_hex(bytes)),
-        1 => ("binary", to_binary(bytes)),
-        2 => ("octal", to_octal(bytes)),
-        3 => ("base32", to_base32(bytes)),
-        _ => ("rot13", rot13(flag)),
+// ---------------------------------------------------------------------
+// PRNGs used as keystreams
+// ---------------------------------------------------------------------
+struct XorShift32(u32);
+impl Iterator for XorShift32 {
+    type Item = u8;
+    fn next(&mut self) -> Option<u8> {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.0 = x;
+        Some((x & 0xFF) as u8)
     }
 }
 
-/// The genuine chronicle entry, decoded only if the entered word
-/// matches it exactly.
-fn decode_real_entry() -> String {
-    let encoded = "2b9u0utfb1l2tx045155atb4ph6odiaeo0z0e1xuan423aufrjp";
-    let key = real_key();
-    let bytes = base36_decode(encoded, 33);
-    let xored = xor_key(&bytes, key.as_bytes());
-    String::from_utf8_lossy(&xored).to_string()
-}
-
-/// Old chronicle entry, kept for the record - never checked against anything.
-fn decode_archive_entry_1() -> String {
-    let encoded = "1ywoutg4e1r4btcsz5e0w4qrkmkaxgx2rv";
-    let key = b"MENELIK1896";
-    let bytes = base36_decode(encoded, 22);
-    let xored = xor_key(&bytes, key);
-    String::from_utf8_lossy(&xored).to_string()
-}
-
-fn decode_archive_entry_2() -> String {
-    let encoded = "251ks6z9ajvbd83ag0wvgp8lj7d8mbr2nm";
-    let key = b"LOSTPAPER2";
-    let bytes = base36_decode(encoded, 22);
-    let xored = xor_key(&bytes, key);
-    String::from_utf8_lossy(&xored).to_string()
-}
-
-fn decode_archive_entry_3() -> String {
-    let encoded = "3kt11xmhti9zeeofa5g0omse55e6baeylgv";
-    let key = b"BURNTNOTE3";
-    let bytes = base36_decode(encoded, 23);
-    let xored = xor_key(&bytes, key);
-    String::from_utf8_lossy(&xored).to_string()
-}
-
-// --- structurally identical decoy checks --------------------------------
-// These look exactly like the real check: split key, decode, compare.
-// Neither is reachable from the normal menu - only from undocumented
-// flags - but nothing in their shape gives that away by itself.
-
-const DECOY1_KEY_PART_A: &str = "FALSEW";
-const DECOY1_KEY_PART_B_OBF: [u8; 4] = [101, 120, 110, 27];
-
-fn decoy1_key() -> String {
-    reconstruct_key(DECOY1_KEY_PART_A, &DECOY1_KEY_PART_B_OBF)
-}
-
-fn decode_decoy_check_1() -> String {
-    let encoded = "1m8uolp8ge3rsh38l2v8f2twh83oqqk3pylv2";
-    let key = decoy1_key();
-    let bytes = base36_decode(encoded, 24);
-    let xored = xor_key(&bytes, key.as_bytes());
-    String::from_utf8_lossy(&xored).to_string()
-}
-
-fn verify_word_decoy1() {
-    print!("Enter the word of victory > ");
-    io::stdout().flush().unwrap();
-    let mut input = String::new();
-    io::stdin().read_line(&mut input).expect("Failed to read input");
-    let word = input.trim();
-
-    if word == decoy1_key() {
-        println!();
-        println!("The word is correct. The sealed entry opens...");
-        println!("  >>> {} <<<", decode_decoy_check_1());
-    } else {
-        println!();
-        println!("That is not the word. The entry stays sealed.");
+struct XorShift64(u64);
+impl Iterator for XorShift64 {
+    type Item = [u8; 8];
+    fn next(&mut self) -> Option<[u8; 8]> {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        Some(x.to_le_bytes())
     }
 }
 
-const DECOY2_KEY_PART_A: &str = "TRAPKE";
-const DECOY2_KEY_PART_B_OBF: [u8; 4] = [115, 26, 26, 24];
-
-fn decoy2_key() -> String {
-    reconstruct_key(DECOY2_KEY_PART_A, &DECOY2_KEY_PART_B_OBF)
-}
-
-fn decode_decoy_check_2() -> String {
-    let encoded = "4uygdla5jx5nxxveg7x2ycj4l0ta3t3146ujx";
-    let key = decoy2_key();
-    let bytes = base36_decode(encoded, 24);
-    let xored = xor_key(&bytes, key.as_bytes());
-    String::from_utf8_lossy(&xored).to_string()
-}
-
-fn verify_word_decoy2() {
-    print!("Enter the word of victory > ");
-    io::stdout().flush().unwrap();
-    let mut input = String::new();
-    io::stdin().read_line(&mut input).expect("Failed to read input");
-    let word = input.trim();
-
-    if word == decoy2_key() {
-        println!();
-        println!("The word is correct. The sealed entry opens...");
-        println!("  >>> {} <<<", decode_decoy_check_2());
-    } else {
-        println!();
-        println!("That is not the word. The entry stays sealed.");
-    }
-}
-
-const NUM_ROUNDS: usize = 4;
-
-fn show_archive() {
-    println!("OLD CHRONICLE ENTRIES (unverified, kept for the record):");
-    println!("  1895 entry: {}", decode_archive_entry_1());
-    println!("  1896 entry: {}", decode_archive_entry_2());
-    println!("  undated entry: {}", decode_archive_entry_3());
-    println!();
-    println!("These are not checked against anything - they're just old paper.");
-}
-
-fn prompt_choice(round: usize) -> Category {
-    loop {
-        println!();
-        println!("--- Requisition order {} of {} ---", round, NUM_ROUNDS);
-        println!("1. Request Ammunition");
-        println!("2. Request Reinforcements");
-        println!("3. Request Medical Supplies");
-        print!("> ");
-        io::stdout().flush().unwrap();
-
-        let mut input = String::new();
-        io::stdin().read_line(&mut input).expect("Failed to read input");
-
-        match input.trim().parse::<i32>() {
-            Ok(1) => return Category::Ammunition,
-            Ok(2) => return Category::Reinforcements,
-            Ok(3) => return Category::Medical,
-            _ => println!("Enter 1, 2, or 3."),
+fn flag_keystream(seed: u64, n: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(n);
+    for block in XorShift64(seed) {
+        out.extend_from_slice(&block);
+        if out.len() >= n {
+            break;
         }
     }
+    out.truncate(n);
+    out
 }
 
-fn verify_word() {
-    print!("Enter the word of victory > ");
-    io::stdout().flush().unwrap();
-    let mut input = String::new();
-    io::stdin().read_line(&mut input).expect("Failed to read input");
-    let word = input.trim();
+fn rol8(b: u8, r: u32) -> u8 {
+    b.rotate_left(r % 8)
+}
 
-    if word == real_key() {
-        println!();
-        println!("The word is correct. The sealed entry opens...");
-        let flag = decode_real_entry();
-        println!("  >>> {} <<<", flag);
-        let (fmt_name, encoded) = random_encode(&flag);
-        println!("  (also transmitted in {}: {})", fmt_name, encoded);
-    } else {
-        println!();
-        println!("That is not the word. The entry stays sealed.");
+// ---------------------------------------------------------------------
+// Custom hash (FNV1a variant with a rotate mixed in)
+// ---------------------------------------------------------------------
+fn custom_hash(data: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in data {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+        h = h.rotate_left(13);
     }
+    h
+}
+
+const MIX_CONSTANT: u64 = 0x5a17_c39e_4b8f_0d21;
+
+// ---------------------------------------------------------------------
+// Obfuscated key material.
+// The real key is split into 4 logical chunks. Each chunk is XORed with
+// its own xorshift32 keystream, then bit-rotated, then the four physical
+// chunks are stored out of logical order. STORE_ORDER[slot] tells you
+// which logical chunk lives in that physical slot.
+// ---------------------------------------------------------------------
+const STORE_ORDER: [usize; 4] = [2, 0, 3, 1];
+const SEEDS: [u32; 4] = [0xA53C9F21, 0x1274BEEF, 0x7788CAFE, 0x0FEEDB33];
+const ROTS: [u32; 4] = [3, 5, 2, 6];
+
+const PHYS_SLOT_0: [u8; 3] = [253, 45, 95];
+const PHYS_SLOT_1: [u8; 3] = [13, 225, 112];
+const PHYS_SLOT_2: [u8; 2] = [181, 195];
+const PHYS_SLOT_3: [u8; 3] = [162, 144, 191];
+
+fn recover_chunk(slot_bytes: &[u8], logical_idx: usize) -> Vec<u8> {
+    let ks = XorShift32(SEEDS[logical_idx]);
+    slot_bytes
+        .iter()
+        .zip(ks)
+        .map(|(&b, k)| {
+            let unrot = b.rotate_right(ROTS[logical_idx] % 8);
+            unrot ^ k
+        })
+        .collect()
+}
+
+fn reassemble_key() -> Vec<u8> {
+    let physical: [&[u8]; 4] = [&PHYS_SLOT_0, &PHYS_SLOT_1, &PHYS_SLOT_2, &PHYS_SLOT_3];
+    let mut logical: [Vec<u8>; 4] = [vec![], vec![], vec![], vec![]];
+    for (slot, &logical_idx) in STORE_ORDER.iter().enumerate() {
+        logical[logical_idx] = recover_chunk(physical[slot], logical_idx);
+    }
+    logical.concat()
+}
+
+// ---------------------------------------------------------------------
+// Decoys. These run, produce plausible-looking output, and are wired
+// into main so static tracing sees "validation-shaped" code paths that
+// are not the real gate.
+// ---------------------------------------------------------------------
+const DECOY_SLOT_A: [u8; 9] = [111, 30, 200, 4, 220, 77, 9, 250, 61];
+const DECOY_SEED_A: u32 = 0xC0FFEE11;
+const DECOY_ROT_A: u32 = 4;
+const DECOY_TARGET_A: u64 = 0x1122334455667788;
+
+fn decoy_check_a(input: &[u8]) -> bool {
+    let ks = XorShift32(DECOY_SEED_A);
+    let candidate: Vec<u8> = DECOY_SLOT_A
+        .iter()
+        .zip(ks)
+        .map(|(&b, k)| b.rotate_right(DECOY_ROT_A % 8) ^ k)
+        .collect();
+    let _ = candidate; // looks like it should compare `input` to `candidate`
+    custom_hash(input) == DECOY_TARGET_A
+}
+
+fn decoy_check_b(input: &[u8]) -> bool {
+    // A second red herring: checks length parity and a rolling XOR,
+    // shaped like real validation logic but never gates the flag.
+    if input.is_empty() {
+        return false;
+    }
+    let mut acc: u8 = 0x5A;
+    for &b in input {
+        acc = acc.wrapping_add(rol8(b, 3));
+    }
+    acc == 0x00 && input.len() % 2 == 0
+}
+
+// ---------------------------------------------------------------------
+// The flag: base92-encoded ciphertext. The XOR keystream used to
+// encrypt it is derived from custom_hash(correct_key), so decoding
+// only produces the right plaintext when the *runtime* hash of
+// whatever was typed happens to equal the value the flag was
+// encrypted under. Patching the success branch alone will not help.
+// ---------------------------------------------------------------------
+const FLAG_CIPHER_B92: &str = "#Y1.,E5mO7[(#}]7=_e+W1J2B4-g0DF<REAB?;V!";
+const FLAG_CIPHER_LEN: usize = 29; // real ciphertext length before base92's 4-byte padding
+
+fn decode_flag(key_bytes: &[u8]) -> Vec<u8> {
+    let seed = custom_hash(key_bytes) ^ MIX_CONSTANT; // MIX_CONSTANT: a second, unrelated-looking literal
+    let mut cipher = base92_decode(FLAG_CIPHER_B92);
+    cipher.truncate(FLAG_CIPHER_LEN);
+    let ks = flag_keystream(seed, cipher.len());
+    cipher.iter().zip(ks).map(|(a, b)| a ^ b).collect()
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    if args.len() > 1 && args[1] == "--archive" {
-        show_archive();
-        return;
-    }
-    if args.len() > 1 && args[1] == "--check1" {
-        verify_word_decoy1();
-        return;
-    }
-    if args.len() > 1 && args[1] == "--check2" {
-        verify_word_decoy2();
-        return;
-    }
+    print!("== The Adwa Chronicle II ==\nEnter the key: ");
+    io::stdout().flush().ok();
 
-    println!("=====================================================");
-    println!("              THE ADWA CHRONICLE - 1896");
-    println!("=====================================================");
-    println!();
-    println!("\"I shall not fold my arms and be a spectator when");
-    println!(" countries from afar are coming over to carve up");
-    println!(" Africa amongst themselves.\"");
-    println!("                            - Emperor Menelik II");
-    println!();
-    println!("Supplies are short. You have {} requisition orders.", NUM_ROUNDS);
-    println!("Every order is entered in the chronicle. Choose carefully.");
+    let mut input = String::new();
+    io::stdin().read_line(&mut input).ok();
+    let input = input.trim().as_bytes();
 
-    let mut expenses: Vec<Expense> = Vec::new();
-    let mut ammo_count = 0u32;
-    let mut reinf_count = 0u32;
-    let mut medical_count = 0u32;
-    let mut last_choice: Option<Category> = None;
+    let _ = decoy_check_a(input);
+    let _ = decoy_check_b(input);
 
-    for round in 1..=NUM_ROUNDS {
-        let category = prompt_choice(round);
+    // reassemble_key() is now the ONLY source of truth, and it's
+    // on the real execution path — nothing to strip in release.
+    let correct_key = reassemble_key();
+    let user_hash = custom_hash(input);
+    let correct_hash = custom_hash(&correct_key); // computed at runtime, never stored as a literal
 
-        expenses.push(Expense {
-            amount: category_cost(category),
-            category,
-            notes: format!("Round {round} requisition"),
-        });
+    // keystream is derived directly from the user's input bytes.
+    // If the input is wrong, the flag decodes into garbage. Patching
+    // the jump or dumping memory with an incorrect key will not yield the flag.
+    let flag = decode_flag(input);
 
-        let count = match category {
-            Category::Ammunition => {
-                ammo_count += 1;
-                ammo_count
-            }
-            Category::Reinforcements => {
-                reinf_count += 1;
-                reinf_count
-            }
-            Category::Medical => {
-                medical_count += 1;
-                medical_count
-            }
-        };
-
-        let repeated = matches!(
-            (last_choice, category),
-            (Some(Category::Ammunition), Category::Ammunition)
-                | (Some(Category::Reinforcements), Category::Reinforcements)
-                | (Some(Category::Medical), Category::Medical)
-        );
-
-        if repeated {
-            println!(
-                "Logged: {} requested again, back to back. The men grumble but comply.",
-                category_name(category)
-            );
-        } else if count >= 2 {
-            println!(
-                "Logged: {} requested. Reserves are running thin now.",
-                category_name(category)
-            );
-        } else {
-            println!("Logged: {} requested.", category_name(category));
+    if user_hash == correct_hash {
+        match String::from_utf8(flag) {
+            Ok(s) => println!("ACCESS GRANTED\n{}", s),
+            Err(_) => println!("ACCESS DENIED"),
         }
-
-        last_choice = Some(category);
+    } else {
+        println!("ACCESS DENIED");
     }
 
-    println!();
-    println!("=====================================================");
-    println!("           REQUISITIONS COMPLETE");
-    println!("=====================================================");
-
-    loop {
-        println!();
-        println!("1. List Chronicle Entries");
-        println!("2. Total Expenditure");
-        println!("3. Speak the Word of Victory");
-        println!("4. Quit");
-        print!("> ");
-        io::stdout().flush().unwrap();
-
-        let mut choice_input = String::new();
-        io::stdin().read_line(&mut choice_input).expect("Failed to read input");
-
-        match choice_input.trim().parse::<i32>() {
-            Ok(1) => {
-                for e in &expenses {
-                    println!("{:.2} | {} | {}", e.amount, category_name(e.category), e.notes);
-                }
-            }
-            Ok(2) => {
-                println!("Total expenditure: {:.2}", total_expense(&expenses));
-            }
-            Ok(3) => verify_word(),
-            Ok(4) => {
-                println!("See You on the other Side Commandor!");
-                break;
-            }
-            _ => println!("Invalid choice."),
-        }
-    }
+    // touch stdin so the binary behaves under both piped and interactive use
+    let mut _drain = [0u8; 0];
+    let _ = io::stdin().read(&mut _drain);
 }
